@@ -4,16 +4,13 @@ on:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/hairwind.yml"
-
-
+      - '.github/workflows/hairwind.yml'
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Build HairWind
         shell: bash
@@ -26,17 +23,20 @@ jobs:
           import Foundation
           import Combine
           import UIKit
+          import AlarmKit
+          import ActivityKit
           @preconcurrency import CoreLocation
 
           @main
           struct HairWind: App {
               var body: some Scene {
-                  WindowGroup { Dashboard().preferredColorScheme(.dark) }
+                  WindowGroup { HairWindHome().preferredColorScheme(.dark) }
               }
           }
 
-          private let mint = Color(red: 0.69, green: 0.97, blue: 0.73)
-          private let forest = Color(red: 0.05, green: 0.20, blue: 0.13)
+          private let mint = Color(red: 0.73, green: 0.88, blue: 0.69)
+          private let gold = Color(red: 0.96, green: 0.74, blue: 0.48)
+          private let forest = Color(red: 0.10, green: 0.21, blue: 0.16)
           private let deep = Color(red: 0.02, green: 0.10, blue: 0.07)
 
           private func wrap(_ angle: Double) -> Double {
@@ -322,6 +322,10 @@ jobs:
                                   .foregroundStyle(mint.opacity(0.46))
                           }
 
+                          if aligned {
+                              Image(systemName: "checkmark.circle.fill").font(.title2)
+                                  .foregroundStyle(mint).position(x: s / 2, y: s * 0.74)
+                          }
                           Image(systemName: "triangle.fill")
                               .font(.caption2)
                               .foregroundStyle(mint)
@@ -339,7 +343,6 @@ jobs:
               @Environment(\.scenePhase) private var phase
               @Environment(\.openURL) private var openURL
               @StateObject private var weather = LocalWeather()
-              @State private var intoWind = true
               @State private var now = Date()
               private let timer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
 
@@ -356,12 +359,12 @@ jobs:
 
               private var turn: Double? {
                   guard let from, let heading = weather.heading else { return nil }
-                  return wrap(from + (intoWind ? 0 : 180) - heading + 180) - 180
+                  return wrap(from + 180 - heading + 180) - 180
               }
 
               private var guidance: String {
                   if let turn {
-                      if abs(turn) <= 10 { return "You're lined up" }
+                      if abs(turn) <= 10 { return "Wind at your back" }
                       if abs(turn) >= 175 { return "Turn around" }
                       return "Turn \(turn < 0 ? "left" : "right") \(Int(abs(turn).rounded()))°"
                   }
@@ -388,7 +391,7 @@ jobs:
                               VStack(alignment: .leading, spacing: 5) {
                                   Label("LOCAL WEATHER", systemImage: "location.fill")
                                       .font(.caption2.bold()).tracking(1).foregroundStyle(mint)
-                                  Text("HairWind").font(.system(.largeTitle, design: .rounded).bold())
+                                  Text("Wind compass").font(.system(.largeTitle, design: .serif).weight(.medium))
                               }
                               Spacer()
                               VStack(alignment: .trailing, spacing: 3) {
@@ -404,8 +407,9 @@ jobs:
                           if current == nil { loadingCard } else { readyCard }
 
                           VStack(spacing: 11) {
-                              Text("HOW TO USE").font(.caption.bold()).tracking(2).foregroundStyle(mint)
-                              Text("1. Hold your iPhone flat, with the top pointing where you’re looking.\n2. Turn your body the way the arrow points until it points up and turns green.")
+                              Mascot(windy: false, happy: true).scaleEffect(0.52).frame(height: 65).clipped()
+                              Text("QUICK GUIDE").font(.caption.bold()).tracking(2).foregroundStyle(mint)
+                              Text("Hold your phone flat, top edge pointing where you’re looking. Follow the arrow with your body until it turns green. Keep facing that way: the wind is behind you.")
                                   .font(.subheadline)
                                   .foregroundStyle(.white.opacity(0.82))
                                   .frame(maxWidth: .infinity, alignment: .leading)
@@ -422,8 +426,6 @@ jobs:
                       .frame(maxWidth: 460)
                       .frame(maxWidth: .infinity)
                   }
-                  .background(LinearGradient(colors: [forest, deep], startPoint: .topLeading, endPoint: .bottomTrailing)
-                      .ignoresSafeArea())
                   .tint(mint)
                   .onAppear { if phase == .active { weather.start() } }
                   .onChange(of: phase) { _, value in
@@ -468,19 +470,18 @@ jobs:
 
               private var readyCard: some View {
                   VStack(spacing: 12) {
-                      Mascot(windy: false, happy: true).frame(height: 104).clipped()
-                      Picker("Which way to face", selection: $intoWind) {
-                          Text("Face into wind").tag(true)
-                          Text("Face away").tag(false)
-                      }.pickerStyle(.segmented)
-
-                      Text(intoWind ? "Try this to keep hair out of your face." : "Point your back toward the wind.")
-                          .font(.caption).foregroundStyle(.white.opacity(0.68))
-
+                      HStack {
+                          Label("BACK TO THE WIND", systemImage: "figure.stand")
+                              .font(.caption.weight(.semibold)).tracking(1.7)
+                          Spacer()
+                          if let from {
+                              Text("FACE \(bearing(from + 180))").font(.caption.monospaced().weight(.medium))
+                          }
+                      }.foregroundStyle(mint)
                       Compass(heading: weather.heading, turn: turn)
 
                       Text(guidance)
-                          .font(.system(.title2, design: .rounded).bold())
+                          .font(.system(.title2, design: .serif).weight(.semibold))
                           .foregroundStyle(aligned ? mint : .white)
                       if let heading = weather.heading {
                           Text("Phone pointing \(bearing(heading))").font(.caption.monospacedDigit())
@@ -492,7 +493,7 @@ jobs:
 
                       Divider()
                       if let from {
-                          Text("Wind from \(bearing(from)) → toward \(bearing(from + 180))")
+                          Text("Wind coming from \(bearing(from))")
                               .font(.subheadline.bold())
                       }
                       if let wind = current?.current {
@@ -525,6 +526,211 @@ jobs:
                   .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(mint.opacity(0.15)) }
               }
           }
+
+          private struct HairWindHome: View {
+              @State private var screen = 0
+
+              var body: some View {
+                  TabView(selection: $screen) {
+                      Dashboard().tag(0)
+                      Group {
+                          if #available(iOS 26.0, *) {
+                              WakeScreen()
+                          } else {
+                              VStack(spacing: 12) {
+                                  Image(systemName: "alarm").font(.largeTitle).foregroundStyle(gold)
+                                  Text("Wake-up alarm").font(.system(.title, design: .serif))
+                                  Text("The alarm needs iOS 26 or newer. The wind compass still works.")
+                                      .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                              }.padding(24)
+                          }
+                      }.tag(1)
+                  }
+                  .tabViewStyle(.page(indexDisplayMode: .never))
+                  .safeAreaInset(edge: .bottom, spacing: 0) {
+                      HStack(spacing: 10) {
+                          tab("Wind", icon: "location.north.circle", index: 0)
+                          tab("Alarm", icon: "alarm", index: 1)
+                      }
+                      .padding(8)
+                      .background(deep, in: RoundedRectangle(cornerRadius: 22))
+                      .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.13)) }
+                      .padding(.horizontal, 20).padding(.bottom, 6)
+                      .frame(maxWidth: 460)
+                  }
+                  .background(LinearGradient(colors: [forest, deep], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
+              }
+
+              private func tab(_ title: String, icon: String, index: Int) -> some View {
+                  Button { screen = index } label: {
+                      Label(title, systemImage: icon)
+                          .font(.subheadline.weight(.semibold))
+                          .foregroundStyle(screen == index ? deep : mint)
+                          .frame(maxWidth: .infinity, minHeight: 44)
+                          .background(screen == index ? mint : .clear, in: RoundedRectangle(cornerRadius: 15))
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityAddTraits(screen == index ? .isSelected : [])
+              }
+          }
+
+          @available(iOS 26.0, *)
+          private struct WakeMetadata: AlarmMetadata {}
+
+          @available(iOS 26.0, *)
+          @MainActor
+          private struct WakeScreen: View {
+              @Environment(\.scenePhase) private var phase
+              @AppStorage("wake.hour") private var savedHour = 6
+              @AppStorage("wake.minute") private var savedMinute = 30
+              @AppStorage("wake.alien") private var savedAlien = true
+              @AppStorage("wake.weekdays") private var savedWeekdays = true
+              @State private var time = Date()
+              @State private var alien = true
+              @State private var weekdays = true
+              @State private var armed = false
+              @State private var busy = false
+              @State private var status: String?
+              private let manager = AlarmManager.shared
+              private let id = UUID(uuidString: "81BF8A70-657E-43AB-8BC6-FE545DBE2C03")!
+
+              private var hour: Int { Calendar.current.component(.hour, from: time) }
+              private var minute: Int { Calendar.current.component(.minute, from: time) }
+              private var allowed: Bool { hour * 60 + minute <= 7 * 60 + 50 }
+
+              var body: some View {
+                  ScrollView {
+                      VStack(alignment: .leading, spacing: 20) {
+                          VStack(alignment: .leading, spacing: 7) {
+                              Label("MORNING ONLY", systemImage: "sunrise.fill")
+                                  .font(.caption.bold()).tracking(2).foregroundStyle(gold)
+                              Text("Wake-up alarm").font(.system(.largeTitle, design: .serif).weight(.medium))
+                              Text("Set it, lock your phone, and let iOS ring it.")
+                                  .font(.subheadline).foregroundStyle(.secondary)
+                          }
+                          VStack(alignment: .leading, spacing: 16) {
+                              HStack {
+                                  Label(armed ? "ARMED" : "NOT ARMED", systemImage: armed ? "checkmark.circle.fill" : "alarm")
+                                      .font(.caption.bold()).tracking(1.5).foregroundStyle(armed ? mint : gold)
+                                  Spacer()
+                                  if armed {
+                                      Text("\(formatted(savedHour, savedMinute)) · \(savedWeekdays ? "Mon–Fri" : "Daily")")
+                                          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                  }
+                              }
+                              DatePicker("Wake-up time", selection: $time, displayedComponents: .hourAndMinute)
+                                  .tint(gold)
+                              Divider()
+                              Text("ALARM SOUND").font(.caption.bold()).tracking(1.4).foregroundStyle(gold)
+                              Picker("Alarm sound", selection: $alien) {
+                                  Text("Alien siren").tag(true)
+                                  Text("Classic").tag(false)
+                              }.pickerStyle(.segmented)
+                              Toggle("Weekdays only", isOn: $weekdays).tint(mint)
+                              Button {
+                                  Task { await arm() }
+                              } label: {
+                                  Label(busy ? "Saving…" : armed ? "Update alarm" : "Arm alarm", systemImage: "alarm.fill")
+                                      .font(.body.weight(.semibold))
+                                      .foregroundStyle(deep)
+                                      .frame(maxWidth: .infinity, minHeight: 48)
+                                      .background(allowed ? gold : gold.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                              }.buttonStyle(.plain).disabled(busy || !allowed)
+                              if armed {
+                                  Button("Turn off alarm", role: .destructive) { cancel() }
+                                      .font(.subheadline.weight(.semibold)).disabled(busy)
+                              }
+                              if !allowed {
+                                  Text("Choose a time from midnight to 7:50 AM. The alarm won’t be set for later.")
+                                      .font(.footnote).foregroundStyle(gold)
+                              }
+                              if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
+                          }
+                          .padding(18)
+                          .background(deep.opacity(0.76), in: RoundedRectangle(cornerRadius: 24))
+                          .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.10)) }
+
+                          VStack(alignment: .leading, spacing: 12) {
+                              Label("School-hours block", systemImage: "lock.shield")
+                                  .font(.headline).foregroundStyle(mint)
+                              Text("No scheduled starts from 8 AM to 4 PM, any day. No snooze. Stop the alarm from your Lock Screen when it rings.")
+                              Divider()
+                              Label("Volume", systemImage: "speaker.wave.3")
+                                  .font(.headline).foregroundStyle(mint)
+                              Text("Set the alarm volume in iPhone Settings → Sounds & Haptics. HairWind can’t turn it to max for you.")
+                          }
+                          .font(.subheadline).foregroundStyle(.secondary).padding(18)
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                          .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22))
+                      }.padding(20).frame(maxWidth: 460).frame(maxWidth: .infinity)
+                  }
+                  .onAppear {
+                      time = Calendar.current.date(bySettingHour: savedHour, minute: savedMinute, second: 0, of: Date()) ?? Date()
+                      alien = savedAlien
+                      weekdays = savedWeekdays
+                      check()
+                  }
+                  .onChange(of: phase) { _, value in if value == .active { check() } }
+              }
+
+              private func formatted(_ h: Int, _ m: Int) -> String {
+                  (Calendar.current.date(bySettingHour: h, minute: m, second: 0, of: Date()) ?? Date())
+                      .formatted(date: .omitted, time: .shortened)
+              }
+
+              private func check() {
+                  do { armed = try manager.alarms.contains(where: { $0.id == id }) }
+                  catch { armed = false }
+              }
+
+              private func cancel() {
+                  do {
+                      try manager.cancel(id: id)
+                      armed = false
+                      status = "Alarm is off."
+                  } catch { status = "Couldn’t turn it off: \(error.localizedDescription)" }
+              }
+
+              private func arm() async {
+                  guard allowed, !busy else { return }
+                  let h = hour, m = minute, useAlien = alien, useWeekdays = weekdays
+                  busy = true
+                  status = nil
+                  defer { busy = false }
+                  do {
+                      if manager.authorizationState != .authorized {
+                          guard try await manager.requestAuthorization() == .authorized else {
+                              status = "Allow Alarms for HairWind in Settings, then try again."
+                              return
+                          }
+                      }
+                      let days: [Locale.Weekday] = useWeekdays ? [.monday, .tuesday, .wednesday, .thursday, .friday] :
+                          [.monday, .tuesday, .wednesday, .thursday, .friday, .saturday, .sunday]
+                      let alarmTime = Alarm.Schedule.Relative.Time(hour: h, minute: m)
+                      let schedule: Alarm.Schedule = .relative(.init(time: alarmTime, repeats: .weekly(days)))
+                      let alert = AlarmPresentation.Alert(title: "HairWind · Wake up",
+                          stopButton: AlarmButton(text: "Stop", textColor: .white, systemImageName: "stop.fill"))
+                      let attributes = AlarmAttributes(presentation: AlarmPresentation(alert: alert),
+                          metadata: WakeMetadata(), tintColor: gold)
+                      let config = AlarmManager.AlarmConfiguration<WakeMetadata>.alarm(schedule: schedule,
+                          attributes: attributes, sound: useAlien ? .named("Alien.caf") : .default)
+                      if try manager.alarms.contains(where: { $0.id == id }) {
+                          try manager.cancel(id: id)
+                          armed = false
+                      }
+                      _ = try await manager.schedule(id: id, configuration: config)
+                      savedHour = h
+                      savedMinute = m
+                      savedAlien = useAlien
+                      savedWeekdays = useWeekdays
+                      armed = true
+                      status = "Alarm set for \(formatted(h, m))."
+                  } catch {
+                      check()
+                      status = "Couldn’t set the alarm: \(error.localizedDescription)"
+                  }
+              }
+          }
           SWIFT
 
           python3 - <<'PY'
@@ -537,8 +743,8 @@ jobs:
               "CFBundleInfoDictionaryVersion": "6.0",
               "CFBundleName": "HairWind",
               "CFBundlePackageType": "APPL",
-              "CFBundleShortVersionString": "2.0",
-              "CFBundleVersion": "2",
+              "CFBundleShortVersionString": "3.0",
+              "CFBundleVersion": "3",
               "CFBundleSupportedPlatforms": ["iPhoneOS"],
               "DTPlatformName": "iphoneos",
               "MinimumOSVersion": "17.0",
@@ -547,6 +753,7 @@ jobs:
               "UIRequiredDeviceCapabilities": ["arm64"],
               "UISupportedInterfaceOrientations": ["UIInterfaceOrientationPortrait"],
               "UILaunchScreen": {"UIColorName": ""},
+              "NSAlarmKitUsageDescription": "HairWind schedules the morning alarm you set.",
               "NSLocationWhenInUseUsageDescription": "HairWind uses your location for true north and sends rounded coordinates to Open-Meteo for local wind and precipitation forecasts.",
           }
           p["UILaunchScreen"] = {}
@@ -554,7 +761,38 @@ jobs:
               plistlib.dump(p, f)
           PY
 
+          if [[ "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -lt 26 ]]; then
+            for candidate in /Applications/Xcode_26*.app; do
+              if [[ -d "$candidate/Contents/Developer" ]]; then
+                export DEVELOPER_DIR="$candidate/Contents/Developer"
+                if xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then break; fi
+              fi
+            done
+          fi
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [[ "${SDK_VERSION%%.*}" -lt 26 ]]; then echo "iOS 26 SDK required" >&2; exit 1; fi
+          xcodebuild -version
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          /usr/libexec/PlistBuddy -c "Add :DTPlatformVersion string $SDK_VERSION" Payload/HairWind.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :DTSDKName string iphoneos$SDK_VERSION" Payload/HairWind.app/Info.plist
+          python3 - <<'SOUND'
+          import math, struct, wave
+          rate = 22050
+          samples = bytearray()
+          phase = 0.0
+          for n in range(rate * 6):
+              t = n / rate
+              elapsed = t % 1.2
+              f = 630 + 320 * (0.5 + 0.5 * math.sin(2 * math.pi * 3.2 * t))
+              phase += 2 * math.pi * f / rate
+              env = max(0, min(1, elapsed / 0.055, (0.88 - elapsed) / 0.12))
+              value = int(23100 * env * (0.79 * math.sin(phase) + 0.21 * math.sin(phase * 2)))
+              samples.extend(struct.pack('<h', value))
+          with wave.open('alien.wav', 'wb') as audio:
+              audio.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+              audio.writeframes(samples)
+          SOUND
+          /usr/bin/afconvert -f caff -d LEI16 alien.wav Payload/HairWind.app/Alien.caf
           xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O \
             -target arm64-apple-ios17.0 -sdk "$SDK" \
             HairWind.swift -o Payload/HairWind.app/HairWind
@@ -569,7 +807,6 @@ jobs:
           name: HairWind-IPA
           path: HairWind.ipa
           if-no-files-found: error
-
       - name: Show download link
         env:
           IPA_URL: ${{ steps.ipa.outputs.artifact-url }}
