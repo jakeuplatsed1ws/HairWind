@@ -1,0 +1,564 @@
+name: Build HairWind IPA
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Build HairWind
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Payload/HairWind.app
+
+          cat > HairWind.swift <<'SWIFT'
+          import SwiftUI
+          import Foundation
+          import Combine
+          import UIKit
+          @preconcurrency import CoreLocation
+
+          @main
+          struct HairWind: App {
+              var body: some Scene {
+                  WindowGroup { Dashboard().preferredColorScheme(.dark) }
+              }
+          }
+
+          private let mint = Color(red: 0.69, green: 0.97, blue: 0.73)
+          private let forest = Color(red: 0.05, green: 0.20, blue: 0.13)
+          private let deep = Color(red: 0.02, green: 0.10, blue: 0.07)
+
+          private func wrap(_ angle: Double) -> Double {
+              let n = angle.truncatingRemainder(dividingBy: 360)
+              return n < 0 ? n + 360 : n
+          }
+
+          private func bearing(_ angle: Double) -> String {
+              let n = wrap(angle)
+              let compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+              return "\(compass[Int((n / 45).rounded()) % 8]) \(Int(n.rounded()) % 360)°"
+          }
+
+          private struct Forecast: Decodable {
+              struct Wind: Decodable {
+                  let wind_direction_10m: Double?
+                  let wind_speed_10m: Double
+                  let wind_gusts_10m: Double?
+              }
+              struct Hourly: Decodable {
+                  let time: [Int]
+                  let precipitation_probability: [Int?]
+
+                  func chance(at date: Date) -> Int? {
+                      let endOfHour = (Int(date.timeIntervalSince1970) / 3600 + 1) * 3600
+                      guard let i = time.firstIndex(of: endOfHour),
+                            precipitation_probability.indices.contains(i) else { return nil }
+                      return precipitation_probability[i]
+                  }
+              }
+              let current: Wind
+              let hourly: Hourly?
+          }
+
+          @MainActor
+          private final class LocalWeather: NSObject, ObservableObject, CLLocationManagerDelegate {
+              @Published var forecast: Forecast?
+              @Published var heading: Double?
+              @Published var checked: Date?
+              @Published var loading = false
+              @Published var blocked = false
+              @Published var message: String?
+              let compassAvailable = CLLocationManager.headingAvailable()
+
+              private let manager = CLLocationManager()
+              private var location: CLLocation?
+              private var requestedAt: CLLocation?
+              private var active = false
+
+              override init() {
+                  super.init()
+                  manager.delegate = self
+                  manager.headingOrientation = .portrait
+                  manager.headingFilter = 1
+                  manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+                  manager.distanceFilter = 250
+              }
+
+              func start() {
+                  active = true
+                  guard CLLocationManager.locationServicesEnabled() else {
+                      blocked = true
+                      message = "Turn on Location Services in Settings."
+                      return
+                  }
+                  switch manager.authorizationStatus {
+                  case .notDetermined:
+                      manager.requestWhenInUseAuthorization()
+                  case .authorizedAlways, .authorizedWhenInUse:
+                      if blocked { message = nil }
+                      blocked = false
+                      manager.startUpdatingLocation()
+                      if compassAvailable { manager.startUpdatingHeading() }
+                  default:
+                      blocked = true
+                      forecast = nil
+                      heading = nil
+                      message = "Allow location while using HairWind."
+                  }
+              }
+
+              func stop() {
+                  active = false
+                  manager.stopUpdatingLocation()
+                  manager.stopUpdatingHeading()
+                  heading = nil
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  if active { start() }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateHeading value: CLHeading) {
+                  guard active, !blocked else { return }
+                  heading = value.trueHeading >= 0 && value.headingAccuracy >= 0 &&
+                      value.headingAccuracy <= 25 ? value.trueHeading : nil
+              }
+
+              func locationManagerShouldDisplayHeadingCalibration(_ manager: CLLocationManager) -> Bool {
+                  active && !blocked
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations fixes: [CLLocation]) {
+                  guard active, !blocked, let fix = fixes.last, fix.horizontalAccuracy >= 0,
+                        abs(fix.timestamp.timeIntervalSinceNow) < 120 else { return }
+                  location = fix
+                  let moved = requestedAt.map { fix.distance(from: $0) >= 500 } ?? true
+                  let old = checked.map { Date().timeIntervalSince($0) >= 300 } ?? true
+                  if moved || old { refresh() }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  if location == nil && !blocked {
+                      message = "Couldn't get your location. Try again outside."
+                  }
+              }
+
+              func refresh() {
+                  guard active, !blocked, !loading else { return }
+                  guard let fix = location else {
+                      message = nil
+                      start()
+                      return
+                  }
+                  let locale = Locale(identifier: "en_US_POSIX")
+                  let lat = String(format: "%.3f", locale: locale, fix.coordinate.latitude)
+                  let lon = String(format: "%.3f", locale: locale, fix.coordinate.longitude)
+                  var endpoint = URLComponents()
+                  endpoint.scheme = "https"
+                  endpoint.host = "api.open-meteo.com"
+                  endpoint.path = "/v1/forecast"
+                  endpoint.queryItems = [
+                      .init(name: "latitude", value: lat),
+                      .init(name: "longitude", value: lon),
+                      .init(name: "current", value: "wind_speed_10m,wind_direction_10m,wind_gusts_10m"),
+                      .init(name: "hourly", value: "precipitation_probability"),
+                      .init(name: "forecast_hours", value: "4"),
+                      .init(name: "timeformat", value: "unixtime"),
+                      .init(name: "wind_speed_unit", value: "mph")
+                  ]
+                  guard let url = endpoint.url else { return }
+                  loading = true
+                  message = nil
+                  Task {
+                      defer { loading = false }
+                      do {
+                          let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                          let (data, reply) = try await URLSession.shared.data(for: request)
+                          guard (reply as? HTTPURLResponse)?.statusCode == 200 else {
+                              throw URLError(.badServerResponse)
+                          }
+                          guard !blocked else { return }
+                          forecast = try JSONDecoder().decode(Forecast.self, from: data)
+                          checked = Date()
+                          requestedAt = fix
+                      } catch {
+                          if !blocked { message = "Couldn't update weather. Check your connection and retry." }
+                      }
+                  }
+              }
+          }
+
+          private struct HairShape: Shape {
+              let gust: CGFloat
+              func path(in r: CGRect) -> Path {
+                  func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                      CGPoint(x: x * r.width, y: y * r.height)
+                  }
+                  var hair = Path()
+                  hair.move(to: p(0.10, 0.96))
+                  hair.addQuadCurve(to: p(0.27, 0.38), control: p(0.03, 0.55))
+                  hair.addQuadCurve(to: p(0.54 + gust * 0.20, 0.06), control: p(0.36, 0.38 - gust * 0.21))
+                  hair.addQuadCurve(to: p(0.56 + gust * 0.16, 0.29), control: p(0.68 + gust * 0.25, 0.03))
+                  hair.addQuadCurve(to: p(0.92 + gust * 0.20, 0.12), control: p(0.77, 0.16))
+                  hair.addQuadCurve(to: p(0.89, 0.66), control: p(0.91 + gust * 0.20, 0.48))
+                  hair.addQuadCurve(to: p(0.76, 0.96), control: p(0.88, 0.89))
+                  hair.addQuadCurve(to: p(0.25, 0.71), control: p(0.59, 0.47))
+                  hair.closeSubpath()
+                  return hair
+              }
+          }
+
+          private struct Mascot: View {
+              let windy: Bool
+              let happy: Bool
+              @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+              var body: some View {
+                  TimelineView(.animation(paused: !windy || reduceMotion)) { frame in
+                      let wave = CGFloat((sin(frame.date.timeIntervalSinceReferenceDate * 13) + 1) / 2)
+                      let gust: CGFloat = windy ? (reduceMotion ? 0.65 : wave) : 0
+                      ZStack {
+                          Circle().fill(mint.opacity(0.13)).frame(width: 108, height: 108)
+                          if windy {
+                              Image(systemName: "wind")
+                                  .font(.system(size: 34, weight: .semibold))
+                                  .foregroundStyle(mint.opacity(0.72))
+                                  .offset(x: -72 + gust * 12, y: -7)
+                              Image(systemName: "wind")
+                                  .font(.system(size: 24, weight: .semibold))
+                                  .foregroundStyle(mint.opacity(0.48))
+                                  .offset(x: 72 + gust * 12, y: -28)
+                          } else if happy {
+                              Image(systemName: "sparkles")
+                                  .font(.title2).foregroundStyle(mint)
+                                  .offset(x: 68, y: -24)
+                          }
+                          Capsule().fill(mint.opacity(0.82))
+                              .frame(width: 75, height: 32).offset(y: 42)
+                          Capsule().fill(Color(red: 0.92, green: 0.66, blue: 0.46))
+                              .frame(width: 77, height: 14).offset(y: 5)
+                          RoundedRectangle(cornerRadius: 25)
+                              .fill(Color(red: 1, green: 0.76, blue: 0.55))
+                              .frame(width: 61, height: 67).offset(y: 4)
+                          HStack(spacing: 17) {
+                              Capsule().frame(width: 5, height: windy ? 3 : 7)
+                              Capsule().frame(width: 5, height: windy ? 3 : 7)
+                          }.foregroundStyle(deep).offset(y: 5)
+                          if happy {
+                              Path { p in
+                                  p.move(to: CGPoint(x: 0, y: 1))
+                                  p.addQuadCurve(to: CGPoint(x: 15, y: 1), control: CGPoint(x: 7.5, y: 13))
+                              }.stroke(deep, style: StrokeStyle(lineWidth: 2.7, lineCap: .round))
+                                  .frame(width: 15, height: 9).offset(y: 18)
+                          } else {
+                              Capsule().fill(deep)
+                                  .frame(width: windy ? 9 : 12, height: windy ? 7 : 3)
+                                  .offset(y: 19)
+                          }
+                          HairShape(gust: gust)
+                              .fill(Color(red: 0.20, green: 0.11, blue: 0.08))
+                              .frame(width: 76, height: 52)
+                              .rotationEffect(.degrees(Double(gust) * -13), anchor: .bottom)
+                              .offset(y: -29)
+                      }
+                      .frame(height: 124)
+                      .frame(maxWidth: .infinity)
+                  }
+                  .accessibilityHidden(true)
+              }
+          }
+
+          private struct Compass: View {
+              let heading: Double?
+              let turn: Double?
+
+              var body: some View {
+                  GeometryReader { geo in
+                      let s = geo.size.width
+                      let aligned = turn.map { abs($0) <= 10 } ?? false
+                      ZStack {
+                          Circle().fill(deep.opacity(0.78))
+                          Circle().strokeBorder(mint.opacity(0.25), lineWidth: 1)
+                          Circle().strokeBorder(mint.opacity(0.14), lineWidth: 1).padding(s * 0.24)
+
+                          ForEach(0..<36) { tick in
+                              let a = Double(tick) * Double.pi / 18
+                              Circle().fill(mint.opacity(tick % 3 == 0 ? 0.48 : 0.19))
+                                  .frame(width: tick % 3 == 0 ? 4 : 2, height: tick % 3 == 0 ? 4 : 2)
+                                  .position(x: s / 2 + CGFloat(sin(a)) * s * 0.46,
+                                            y: s / 2 - CGFloat(cos(a)) * s * 0.46)
+                          }
+
+                          if let heading {
+                              ForEach(0..<4) { i in
+                                  let angle = (Double(i) * 90 - heading) * Double.pi / 180
+                                  Text(["N", "E", "S", "W"][i])
+                                      .font(.system(.caption, design: .monospaced).bold())
+                                      .foregroundStyle(i == 0 ? mint : Color.white.opacity(0.65))
+                                      .position(x: s / 2 + CGFloat(sin(angle)) * s * 0.35,
+                                                y: s / 2 - CGFloat(cos(angle)) * s * 0.35)
+                              }
+                          }
+
+                          if let turn {
+                              Image(systemName: "arrow.up")
+                                  .font(.system(size: s * 0.32, weight: .black))
+                                  .foregroundStyle(aligned ? mint : Color(red: 1, green: 0.85, blue: 0.48))
+                                  .rotationEffect(.degrees(turn))
+                          } else {
+                              Image(systemName: "location.north.circle")
+                                  .font(.system(size: s * 0.24))
+                                  .foregroundStyle(mint.opacity(0.46))
+                          }
+
+                          Image(systemName: "triangle.fill")
+                              .font(.caption2)
+                              .foregroundStyle(mint)
+                              .rotationEffect(.degrees(180))
+                              .position(x: s / 2, y: 12)
+                      }
+                  }
+                  .aspectRatio(1, contentMode: .fit)
+                  .frame(maxWidth: 244)
+                  .accessibilityHidden(true)
+              }
+          }
+
+          private struct Dashboard: View {
+              @Environment(\.scenePhase) private var phase
+              @Environment(\.openURL) private var openURL
+              @StateObject private var weather = LocalWeather()
+              @State private var intoWind = true
+              @State private var now = Date()
+              private let timer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+
+              private var current: Forecast? {
+                  guard !weather.blocked, let checked = weather.checked,
+                        now.timeIntervalSince(checked) < 1200 else { return nil }
+                  return weather.forecast
+              }
+
+              private var from: Double? {
+                  guard let wind = current?.current, wind.wind_speed_10m >= 1 else { return nil }
+                  return wind.wind_direction_10m
+              }
+
+              private var turn: Double? {
+                  guard let from, let heading = weather.heading else { return nil }
+                  return wrap(from + (intoWind ? 0 : 180) - heading + 180) - 180
+              }
+
+              private var guidance: String {
+                  if let turn {
+                      if abs(turn) <= 10 { return "You're lined up" }
+                      if abs(turn) >= 175 { return "Turn around" }
+                      return "Turn \(turn < 0 ? "left" : "right") \(Int(abs(turn).rounded()))°"
+                  }
+                  if weather.blocked { return "Location is off" }
+                  if let wind = current?.current, wind.wind_speed_10m < 1 { return "Wind is calm" }
+                  if !weather.compassAvailable { return "Compass unavailable" }
+                  if from != nil { return "Getting your compass heading…" }
+                  return "No current wind direction"
+              }
+
+              private var aligned: Bool {
+                  turn.map { abs($0) <= 10 } ?? false
+              }
+
+              private var rainChance: String {
+                  guard let chance = current?.hourly?.chance(at: now) else { return "—" }
+                  return "\(chance)%"
+              }
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 18) {
+                          HStack(alignment: .top) {
+                              VStack(alignment: .leading, spacing: 5) {
+                                  Label("LOCAL WEATHER", systemImage: "location.fill")
+                                      .font(.caption2.bold()).tracking(1).foregroundStyle(mint)
+                                  Text("HairWind").font(.system(.largeTitle, design: .rounded).bold())
+                              }
+                              Spacer()
+                              VStack(alignment: .trailing, spacing: 3) {
+                                  Label(rainChance, systemImage: "cloud.rain.fill")
+                                      .font(.headline.monospacedDigit()).foregroundStyle(mint)
+                                  Text("Precip. this hour").font(.caption2)
+                                      .foregroundStyle(.white.opacity(0.78))
+                              }
+                              .padding(10)
+                              .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                          }
+
+                          if current == nil { loadingCard } else { readyCard }
+
+                          VStack(spacing: 11) {
+                              Text("HOW TO USE").font(.caption.bold()).tracking(2).foregroundStyle(mint)
+                              Text("1. Hold your iPhone flat, with the top pointing where you’re looking.\n2. Turn your body the way the arrow points until it points up and turns green.")
+                                  .font(.subheadline)
+                                  .foregroundStyle(.white.opacity(0.82))
+                                  .frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                          .padding(16)
+                          .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 20))
+
+                          Link("Open-Meteo forecast · not a street-level wind sensor",
+                               destination: URL(string: "https://open-meteo.com/")!)
+                              .font(.caption2).foregroundStyle(.white.opacity(0.7))
+                              .multilineTextAlignment(.center)
+                      }
+                      .padding(20)
+                      .frame(maxWidth: 460)
+                      .frame(maxWidth: .infinity)
+                  }
+                  .background(LinearGradient(colors: [forest, deep], startPoint: .topLeading, endPoint: .bottomTrailing)
+                      .ignoresSafeArea())
+                  .tint(mint)
+                  .onAppear { if phase == .active { weather.start() } }
+                  .onChange(of: phase) { _, value in
+                      if value == .active { now = Date(); weather.start() } else { weather.stop() }
+                  }
+                  .onReceive(timer) { date in
+                      guard phase == .active else { return }
+                      now = date
+                      if let checked = weather.checked, date.timeIntervalSince(checked) >= 300 {
+                          weather.refresh()
+                      }
+                  }
+              }
+
+              private var loadingCard: some View {
+                  let waiting = !weather.blocked && weather.message == nil
+                  return VStack(spacing: 12) {
+                      Mascot(windy: waiting, happy: false)
+                      Text(waiting ? "Checking your local weather…" : "Weather not ready")
+                          .font(.title3.bold())
+                      if waiting {
+                          ProgressView()
+                          Text("Getting your location, wind and precipitation.")
+                              .font(.subheadline).foregroundStyle(.secondary)
+                      }
+                      if let message = weather.message {
+                          Text(message).font(.subheadline).foregroundStyle(.secondary)
+                      }
+                      if weather.blocked {
+                          Button("Open Settings") {
+                              if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                          }
+                      } else if !waiting {
+                          Button("Try again") { weather.refresh() }
+                      }
+                  }
+                  .multilineTextAlignment(.center)
+                  .padding(20)
+                  .frame(maxWidth: .infinity)
+                  .background(deep.opacity(0.66), in: RoundedRectangle(cornerRadius: 24))
+              }
+
+              private var readyCard: some View {
+                  VStack(spacing: 12) {
+                      Mascot(windy: false, happy: true).frame(height: 104).clipped()
+                      Picker("Which way to face", selection: $intoWind) {
+                          Text("Face into wind").tag(true)
+                          Text("Face away").tag(false)
+                      }.pickerStyle(.segmented)
+
+                      Text(intoWind ? "Try this to keep hair out of your face." : "Point your back toward the wind.")
+                          .font(.caption).foregroundStyle(.white.opacity(0.68))
+
+                      Compass(heading: weather.heading, turn: turn)
+
+                      Text(guidance)
+                          .font(.system(.title2, design: .rounded).bold())
+                          .foregroundStyle(aligned ? mint : .white)
+                      if let heading = weather.heading {
+                          Text("Phone pointing \(bearing(heading))").font(.caption.monospacedDigit())
+                              .foregroundStyle(.white.opacity(0.7))
+                      } else if from != nil && weather.compassAvailable {
+                          Text("Hold the phone flat and move away from magnets if the heading won’t settle.")
+                              .font(.caption).foregroundStyle(.white.opacity(0.7))
+                      }
+
+                      Divider()
+                      if let from {
+                          Text("Wind from \(bearing(from)) → toward \(bearing(from + 180))")
+                              .font(.subheadline.bold())
+                      }
+                      if let wind = current?.current {
+                          let speed = Int(wind.wind_speed_10m.rounded())
+                          if let gust = wind.wind_gusts_10m {
+                              Text("\(speed) mph wind · \(Int(gust.rounded())) mph gusts")
+                                  .font(.subheadline.monospacedDigit())
+                          } else {
+                              Text("\(speed) mph wind").font(.subheadline.monospacedDigit())
+                          }
+                      }
+                      if let message = weather.message {
+                          Text(message).font(.caption).foregroundStyle(.yellow)
+                      }
+                      if let checked = weather.checked {
+                          Text("Last checked \(checked.formatted(date: .omitted, time: .shortened))")
+                              .font(.caption2).foregroundStyle(.white.opacity(0.65))
+                      }
+                      Button {
+                          weather.refresh()
+                      } label: {
+                          Label(weather.loading ? "Updating…" : "Refresh weather", systemImage: "arrow.clockwise")
+                              .font(.subheadline.bold())
+                      }.disabled(weather.loading)
+                  }
+                  .multilineTextAlignment(.center)
+                  .padding(16)
+                  .frame(maxWidth: .infinity)
+                  .background(deep.opacity(0.66), in: RoundedRectangle(cornerRadius: 24))
+                  .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(mint.opacity(0.15)) }
+              }
+          }
+          SWIFT
+
+          python3 - <<'PY'
+          import plistlib
+          p = {
+              "CFBundleDevelopmentRegion": "en",
+              "CFBundleDisplayName": "HairWind",
+              "CFBundleExecutable": "HairWind",
+              "CFBundleIdentifier": "app.hairwind.compass",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "CFBundleName": "HairWind",
+              "CFBundlePackageType": "APPL",
+              "CFBundleShortVersionString": "2.0",
+              "CFBundleVersion": "2",
+              "CFBundleSupportedPlatforms": ["iPhoneOS"],
+              "DTPlatformName": "iphoneos",
+              "MinimumOSVersion": "17.0",
+              "LSRequiresIPhoneOS": True,
+              "UIDeviceFamily": [1],
+              "UIRequiredDeviceCapabilities": ["arm64"],
+              "UISupportedInterfaceOrientations": ["UIInterfaceOrientationPortrait"],
+              "UILaunchScreen": {"UIColorName": ""},
+              "NSLocationWhenInUseUsageDescription": "HairWind uses your location for true north and sends rounded coordinates to Open-Meteo for local wind and precipitation forecasts.",
+          }
+          p["UILaunchScreen"] = {}
+          with open("Payload/HairWind.app/Info.plist", "wb") as f:
+              plistlib.dump(p, f)
+          PY
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O \
+            -target arm64-apple-ios17.0 -sdk "$SDK" \
+            HairWind.swift -o Payload/HairWind.app/HairWind
+          plutil -lint Payload/HairWind.app/Info.plist
+          zip -qr HairWind.ipa Payload
+          unzip -tq HairWind.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HairWind-IPA
+          path: HairWind.ipa
+          if-no-files-found: error
